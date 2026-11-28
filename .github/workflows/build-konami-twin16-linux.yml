@@ -1,0 +1,243 @@
+name: Build Konami Twin16 MAME (Linux x86_64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout MAME 0.289
+        uses: actions/checkout@v5
+        with:
+          repository: mamedev/mame
+          ref: mame0289
+          path: mame
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            git \
+            python3 \
+            pkg-config \
+            libsdl2-dev \
+            libsdl2-ttf-dev \
+            libfontconfig-dev \
+            libasound2-dev \
+            libpulse-dev \
+            libx11-dev \
+            libxinerama-dev \
+            libxi-dev \
+            libxext-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libudev-dev \
+            libexpat1-dev \
+            zlib1g-dev \
+            zip \
+            unzip
+
+      - name: Check build environment
+        run: |
+          uname -a
+          gcc --version
+          g++ --version
+          python3 --version
+          free -h
+          df -h
+
+      - name: Build Twin16 MAME
+        working-directory: mame
+        run: |
+          set -euo pipefail
+
+          make -j2 \
+            SUBTARGET=twin16mame \
+            SOURCES=src/mame/konami/twin16.cpp \
+            REGENIE=1 \
+            PTR64=1 \
+            OSD=sdl \
+            USE_QTDEBUG=0 \
+            NO_USE_PORTAUDIO=1 \
+            NO_USE_PULSEAUDIO=1 \
+            NO_USE_PIPEWIRE=1 \
+            USE_TAPTUN=0 \
+            USE_PCAP=0 \
+            SYMBOLS=0 \
+            OPTIMIZE=2 \
+            NOWERROR=1 \
+            ARCHOPTS="-U_FORTIFY_SOURCE"
+
+          test -x twin16mame
+
+      - name: Prepare portable package
+        working-directory: mame
+        run: |
+          set -euo pipefail
+
+          OUT="$GITHUB_WORKSPACE/dist"
+
+          mkdir -p "$OUT/lib"
+          mkdir -p "$OUT/roms"
+          mkdir -p "$OUT/diagnostics"
+          mkdir -p "$OUT/source/konami"
+          mkdir -p "$OUT/source/sound"
+
+          cp twin16mame "$OUT/"
+          chmod +x "$OUT/twin16mame"
+
+          cp COPYING "$OUT/"
+          git rev-parse HEAD \
+            > "$OUT/diagnostics/mame-commit.txt"
+
+          ldd twin16mame \
+            > "$OUT/diagnostics/ldd-original.txt"
+
+          while read -r LIB; do
+            NAME="$(basename "$LIB")"
+
+            case "$NAME" in
+              libc.so.*|\
+              libm.so.*|\
+              libpthread.so.*|\
+              libdl.so.*|\
+              librt.so.*|\
+              libresolv.so.*|\
+              libutil.so.*|\
+              libnss_*|\
+              ld-linux*)
+                continue
+                ;;
+            esac
+
+            cp -L "$LIB" "$OUT/lib/$NAME"
+
+          done < <(
+            ldd twin16mame |
+            awk '/=> \// {print $3} /^\s*\// {print $1}' |
+            sort -u
+          )
+
+          cp -a src/mame/konami/twin16* \
+            "$OUT/source/konami/"
+
+          cp -a src/devices/sound/k007232* \
+            "$OUT/source/sound/"
+
+          cp -a src/devices/sound/upd7759* \
+            "$OUT/source/sound/"
+
+          cp -a src/devices/sound/ymopm* \
+            "$OUT/source/sound/"
+
+          cp -a 3rdparty/ymfm \
+            "$OUT/source/"
+
+          if [ -d plugins ]; then
+            cp -a plugins "$OUT/"
+          fi
+
+          touch "$OUT/roms/.gitkeep"
+
+      - name: Create launcher
+        run: |
+          set -euo pipefail
+
+          cat > dist/run-mame.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -e
+
+          HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+          export LD_LIBRARY_PATH="$HERE/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-dummy}"
+          export SDL_AUDIODRIVER="${SDL_AUDIODRIVER:-dummy}"
+
+          exec "$HERE/twin16mame" "$@"
+          EOF
+
+          chmod +x dist/run-mame.sh
+
+      - name: Validate executable and target drivers
+        working-directory: dist
+        run: |
+          set -euo pipefail
+
+          ./run-mame.sh -version \
+            | tee diagnostics/version.txt
+
+          ./run-mame.sh -listfull \
+            > diagnostics/listfull.txt
+
+          ./run-mame.sh -listsource \
+            > diagnostics/listsource.txt
+
+          ./run-mame.sh -listxml gradius2 \
+            > diagnostics/gradius2.xml
+
+          ./run-mame.sh -showusage \
+            > diagnostics/showusage.txt
+
+          echo "Checking required drivers"
+
+          for GAME in \
+            gradius2 \
+            gradius2a \
+            gradius2b \
+            vulcan \
+            vulcana \
+            vulcanb
+          do
+            if ! grep -E "^${GAME}[[:space:]]" \
+              diagnostics/listfull.txt
+            then
+              echo "ERROR: missing driver ${GAME}"
+              exit 1
+            fi
+          done
+
+          echo "Checking Lua support"
+
+          grep -i "autoboot_script" \
+            diagnostics/showusage.txt
+
+          echo "Checking WAV recording support"
+
+          grep -i "wavwrite" \
+            diagnostics/showusage.txt
+
+          LD_LIBRARY_PATH="$PWD/lib" \
+            ldd ./twin16mame \
+            > diagnostics/ldd-portable.txt
+
+          if grep -q "not found" diagnostics/ldd-portable.txt; then
+            cat diagnostics/ldd-portable.txt
+            exit 1
+          fi
+
+          echo "Validation completed successfully"
+
+      - name: Show package contents
+        run: |
+          du -sh dist
+          du -sh dist/*
+          ls -lh dist/twin16mame
+          cat dist/diagnostics/version.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: konami-twin16-mame-linux-x86_64
+          path: dist/
+          if-no-files-found: error
+          include-hidden-files: true
+          compression-level: 6
+          retention-days: 14
